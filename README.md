@@ -1,0 +1,1 @@
+`node build/index.js ../archi-mcp-server-users-crud/build/server.js`

@@ -2,6 +2,7 @@ import { Anthropic } from "@anthropic-ai/sdk";
 import { MessageParam, Tool } from "@anthropic-ai/sdk/resources/messages/messages.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import express from "express";
 import type { RequestHandler } from "express";
 import cors from "cors";
@@ -14,50 +15,122 @@ if (!ANTHROPIC_API_KEY) {
     throw new Error("ANTHROPIC_API_KEY is not set");
 }
 
+interface MCPConnection {
+    client: Client;
+    transport: StdioClientTransport | StreamableHTTPClientTransport;
+    name: string;
+}
+
 class MCPClient {
-    private mcp: Client;
+    private connections: Map<string, MCPConnection> = new Map();
     private llm: Anthropic;
-    private transport: StdioClientTransport | null = null;
     public tools: Tool[] = [];
 
     constructor() {
         this.llm = new Anthropic({
             apiKey: ANTHROPIC_API_KEY,
         });
-        this.mcp = new Client({ name: "mcp-client-cli", version: "1.0.0" });
     }
 
-    async connectToServer(serverScriptPath: string) {
+    async connectToStdioServer(serverScriptPath: string, connectionName: string = 'stdio-server') {
         try {
             const isJs = serverScriptPath.endsWith(".js");
             if (!isJs) {
-                throw new Error("Server script must be a .js");
+                throw new Error("Server script must be a .js file");
             }
 
             const command = process.execPath;
-
-            this.transport = new StdioClientTransport({
+            const transport = new StdioClientTransport({
                 command,
                 args: [serverScriptPath],
             });
-            await this.mcp.connect(this.transport);
 
-            const toolsResult = await this.mcp.listTools();
-            this.tools = toolsResult.tools.map((tool) => {
-                return {
-                    name: tool.name,
-                    description: tool.description,
-                    input_schema: tool.inputSchema,
-                };
+            const client = new Client({
+                name: "mcp-client-multi",
+                version: "1.0.0"
             });
-            console.log(
-                "Connected to server with tools:",
-                this.tools.map(({ name }) => name)
-            );
+
+            await client.connect(transport);
+
+            this.connections.set(connectionName, {
+                client,
+                transport,
+                name: connectionName
+            });
+
+            await this.updateTools();
+            console.log(`Connected to STDIO server '${connectionName}'`);
         } catch (e) {
-            console.log("Failed to connect to MCP server: ", e);
+            console.log(`Failed to connect to STDIO MCP server '${connectionName}': `, e);
             throw e;
         }
+    }
+
+    async connectToHttpServer(serverUrl: string, connectionName: string = 'http-server') {
+        try {
+            const transport = new StreamableHTTPClientTransport(new URL(serverUrl));
+            const client = new Client({
+                name: "mcp-client-multi",
+                version: "1.0.0"
+            });
+
+            await client.connect(transport);
+
+            this.connections.set(connectionName, {
+                client,
+                transport,
+                name: connectionName
+            });
+
+            await this.updateTools();
+            console.log(`Connected to HTTP server '${connectionName}' at ${serverUrl}`);
+        } catch (e) {
+            console.log(`Failed to connect to HTTP MCP server '${connectionName}' at ${serverUrl}: `, e);
+            throw e;
+        }
+    }
+
+    private async updateTools() {
+        const allTools: Tool[] = [];
+
+        for (const [name, connection] of this.connections) {
+            try {
+                const toolsResult = await connection.client.listTools();
+                const serverTools = toolsResult.tools.map((tool) => ({
+                    name: tool.name,
+                    description: `[${name}] ${tool.description}`,
+                    input_schema: tool.inputSchema,
+                }));
+                allTools.push(...serverTools);
+                console.log(`Server '${name}' provides tools:`, serverTools.map(t => t.name));
+            } catch (error) {
+                console.error(`Failed to get tools from server '${name}':`, error);
+            }
+        }
+
+        this.tools = allTools;
+        console.log("All available tools:", this.tools.map(t => t.name));
+    }
+
+    private async callToolOnServer(toolName: string, toolArgs: any): Promise<any> {
+        for (const [name, connection] of this.connections) {
+            try {
+                const toolsResult = await connection.client.listTools();
+                const hasThisTool = toolsResult.tools.some(tool => tool.name === toolName);
+
+                if (hasThisTool) {
+                    console.log(`Calling tool '${toolName}' on server '${name}'`);
+                    return await connection.client.callTool({
+                        name: toolName,
+                        arguments: toolArgs,
+                    });
+                }
+            } catch (error) {
+                console.error(`Error checking tools on server '${name}':`, error);
+            }
+        }
+
+        throw new Error(`Tool '${toolName}' not found on any connected server`);
     }
 
     async processQuery(query: string) {
@@ -78,6 +151,8 @@ class MCPClient {
         const finalText = [];
         const toolResults = [];
 
+        console.log("Claude response:", response.content);
+
         for (const content of response.content) {
             if (content.type === "text") {
                 finalText.push(content.text);
@@ -85,29 +160,51 @@ class MCPClient {
                 const toolName = content.name;
                 const toolArgs = content.input as { [x: string]: unknown } | undefined;
 
-                const result = await this.mcp.callTool({
-                    name: toolName,
-                    arguments: toolArgs,
-                });
-                toolResults.push(result);
-                finalText.push(
-                    `[Calling tool ${toolName} with args ${JSON.stringify(toolArgs)}]`
-                );
+                try {
+                    const result = await this.callToolOnServer(toolName, toolArgs);
+                    toolResults.push(result);
 
-                messages.push({
-                    role: "user",
-                    content: result.content as string,
-                });
+                    finalText.push(
+                        `[Tool ${toolName} executed with args ${JSON.stringify(toolArgs)}]`
+                    );
 
-                const response = await this.llm.messages.create({
-                    model: "claude-sonnet-4-20250514",
-                    max_tokens: 1000,
-                    messages,
-                });
+                    // Add tool result to conversation and get Claude's interpretation
+                    const toolResultMessages: MessageParam[] = [
+                        ...messages,
+                        {
+                            role: "assistant",
+                            content: [content]
+                        },
+                        {
+                            role: "user",
+                            content: [
+                                {
+                                    type: "tool_result",
+                                    tool_use_id: content.id,
+                                    content: JSON.stringify(result.content)
+                                }
+                            ]
+                        }
+                    ];
 
-                finalText.push(
-                    response.content[0].type === "text" ? response.content[0].text : ""
-                );
+                    const followUpResponse = await this.llm.messages.create({
+                        model: "claude-sonnet-4-20250514",
+                        max_tokens: 1000,
+                        messages: toolResultMessages,
+                    });
+
+                    console.log("Follow-up response:", followUpResponse.content);
+
+                    for (const followUpContent of followUpResponse.content) {
+                        if (followUpContent.type === "text") {
+                            finalText.push(followUpContent.text);
+                        }
+                    }
+                } catch (error) {
+                    console.error(`Error calling tool '${toolName}':`, error);
+                    // @ts-ignore
+                    finalText.push(`[Error calling tool ${toolName}: ${error.message}]`);
+                }
             }
         }
 
@@ -115,16 +212,26 @@ class MCPClient {
     }
 
     async cleanup() {
-        await this.mcp.close();
+        for (const [name, connection] of this.connections) {
+            try {
+                await connection.client.close();
+                console.log(`Closed connection to '${name}'`);
+            } catch (error) {
+                console.error(`Error closing connection to '${name}':`, error);
+            }
+        }
+        this.connections.clear();
+    }
+
+    getConnectionInfo() {
+        return Array.from(this.connections.entries()).map(([name, conn]) => ({
+            name,
+            type: conn.transport instanceof StdioClientTransport ? 'STDIO' : 'HTTP'
+        }));
     }
 }
 
 async function main() {
-    if (process.argv.length < 3) {
-        console.log("Usage: node index.ts <path_to_server_script>");
-        return;
-    }
-
     const app = express();
     const port = process.env.PORT || 3000;
 
@@ -134,13 +241,42 @@ async function main() {
     const mcpClient = new MCPClient();
 
     try {
-        await mcpClient.connectToServer(process.argv[2]);
+        // STDIO server
+        const stdioServerPath = process.argv[2];
+        if (stdioServerPath) {
+            await mcpClient.connectToStdioServer(stdioServerPath, 'stdio-server');
+        }
+
+        // HTTP server
+        const httpServerUrl = process.env.HTTP_MCP_SERVER_URL;
+        if (!httpServerUrl) {
+            throw new Error("Must specify HTTP_MCP_SERVER_URL in environment variables");
+        }
+
+        if (process.env.ENABLE_HTTP_SERVER === 'true') {
+            try {
+                await mcpClient.connectToHttpServer(httpServerUrl, 'http-calculator');
+            } catch (error) {
+                // @ts-ignore
+                console.warn('HTTP server connection failed, continuing without it:', error.message);
+            }
+        }
 
         // Health check endpoint
         const healthCheck: RequestHandler = (req, res) => {
-            res.json({ status: 'ok', tools: mcpClient.tools.map(t => t.name) });
+            res.json({
+                status: 'ok',
+                connections: mcpClient.getConnectionInfo(),
+                tools: mcpClient.tools.map(t => t.name)
+            });
         };
         app.get('/health', healthCheck);
+
+        // List tools endpoint
+        const toolsHandler: RequestHandler = (req, res) => {
+            res.json({ tools: mcpClient.tools });
+        };
+        app.get('/tools', toolsHandler);
 
         // LLM interaction endpoint
         const chatHandler: RequestHandler = async (req, res) => {
@@ -164,11 +300,19 @@ async function main() {
         app.listen(port, () => {
             console.log(`Server running on port ${port}`);
             console.log(`Health check: http://localhost:${port}/health`);
+            console.log(`Tools list: http://localhost:${port}/tools`);
             console.log(`Chat endpoint: http://localhost:${port}/chat`);
+            console.log('\nConnected servers:', mcpClient.getConnectionInfo());
         });
 
         process.on('SIGTERM', async () => {
             console.log('SIGTERM received. Shutting down gracefully...');
+            await mcpClient.cleanup();
+            process.exit(0);
+        });
+
+        process.on('SIGINT', async () => {
+            console.log('SIGINT received. Shutting down gracefully...');
             await mcpClient.cleanup();
             process.exit(0);
         });
